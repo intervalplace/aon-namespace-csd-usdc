@@ -71,6 +71,10 @@ price, until its first trade settles on Ethereum. After that it gets
 full-size trades like any other.
 
 From then on:
+- **Take the CSD out**: stop with `--drain`, then `npx tsx scripts/withdraw-csd.ts` shows what each of
+  its keys holds, and `--to <your CSD address> --yes` sends it there. (The CSD keys come from
+  `MM_CSD_SEED`, which is a seed, not a private key; `MM_PRIVATE_KEY` is the Ethereum key, an ordinary
+  one any Ethereum wallet can import, for the USDC and ETH.)
 - **Reprice** when the market moves: stop with `--drain`, then `--set-price 0.12 --from-wallet` ([Moving the price](#moving-the-price)).
 - **Add funds**: `--top-up` ([Deepening the pool](#deepening-the-pool)).
 - **Read the safety stop:** [The circuit breaker](#the-circuit-breaker).
