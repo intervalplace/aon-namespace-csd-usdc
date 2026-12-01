@@ -356,6 +356,19 @@ StateDirectory=covenant-mm
 WantedBy=multi-user.target
 ```
 
+What the journal tells you (`journalctl -u covenant-mm`):
+
+- Every trade it takes, and every trade it turns down with the reason
+  (`[mm] declined buy 0x… : PRICE_MOVED:…`). The same reason is written at most
+  once a minute, with a count of the rest.
+- `LOW GAS`: its ETH is under `MIN_ETH`. It takes no new trades until topped up.
+- `CSD NODE BEHIND`: the newest block its CSD node has is over an hour old, so
+  the node has stopped, lost its peers or is still syncing. Everything the bot
+  knows about CSD is that node's word, so it takes no new trades and publishes
+  no new offers until the node has caught up, then carries on by itself.
+  Compare `curl $CSD_API_URL/tip` with a public node's, and look at the node's
+  own log and peers. `/api/market` shows the same thing as `csd.behind`.
+
 Caddy (HTTPS for the site):
 
 ```

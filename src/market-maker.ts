@@ -94,6 +94,8 @@ export type MarketMakerConfig = {
   rebroadcastSecs?: number;     // resend a CSD payment not mined after this long; default 900
   settleRetrySecs?: number;     // forget a settlement transaction never mined after this long; default 1200
   nodeTimeoutMs?: number;       // default 10000
+  staleNodeSecs?: number;       // the CSD node's newest block may be this old before new trades stop (the node has fallen behind); default 3600
+  clock?: () => number;         // the time by the bot's own clock, in seconds, for judging that (tests move it); default the machine's
   aonNodeUrl: string;           // the AON node(s) the bot reads requests from and publishes to (comma-separated for several)
   watchMs?: number;             // how often AON is checked for new requests; default 1000
   log?: (...a: any[]) => void;
@@ -139,7 +141,8 @@ const VIEWS = [
   { type: "function", name: "lockedUntil", stateMutability: "view", inputs: [{ type: "bytes32" }], outputs: [{ type: "uint256" }] },
 ] as const;
 
-class HttpError extends Error { constructor(public code: number, msg: string) { super(msg); } }
+// (`why`: what the operator is told beside the answer; the answer itself stays the bare word)
+class HttpError extends Error { constructor(public code: number, msg: string, public why?: string) { super(msg); } }
 const bad = (msg: string): never => { throw new HttpError(400, msg); };
 
 export async function startMarketMaker(cfg: MarketMakerConfig) {
@@ -148,7 +151,7 @@ export async function startMarketMaker(cfg: MarketMakerConfig) {
     maxUnconfirmedUsdc: 60_000_000n, maxInstantPerRecipientUsdc: 30_000_000n, maxLossUsdc: 30_000_000n, minUserCsdFee: 1000n,
     buyConfirmations: [10, 30] as [number, number], sellConfirmations: 20, safeConfirmations: 3, bigSaleUsdc: 10_000_000n, bigSaleConfirmations: 6, haltReorgDepth: 2, haltConfirmations: 20, priceToleranceBps: 50n,
     sellPayWindowSecs: 180, maxOpenUnpaid: 3, maxUnpaidPerHour: 2, maxUnpaidPerDay: 10, coinBanSecs: 86400, maxRequestsPerMinute: 20, maxAonChecksPerPass: 10, declinedCheckMs: 60_000, minEthWei: 5_000_000_000_000_000n, sides: ["sell", "buy"] as ("sell" | "buy")[], sellExecutorFeeUsdc: 2_000_000n, watchtowerMs: 60_000, logChunkBlocks: 500, newBuysPerMinute: 6, lateLockSlackSecs: 300,
-    inventoryPieces: 20, pollMs: 5000, watchMs: 1000, rebroadcastSecs: 900, settleRetrySecs: 1200, nodeTimeoutMs: 10_000, broadcastApis: [] as string[], trustProxy: false,
+    inventoryPieces: 20, pollMs: 5000, watchMs: 1000, rebroadcastSecs: 900, settleRetrySecs: 1200, nodeTimeoutMs: 10_000, staleNodeSecs: 3600, broadcastApis: [] as string[], trustProxy: false,
     log: console.log, ...cfg,
   };
   const log = C.log;
@@ -235,11 +238,52 @@ export async function startMarketMaker(cfg: MarketMakerConfig) {
   // Below the reserve, new trades are declined so what's left goes to those.
   let lowGasLogged = 0;
   async function needGas() {
-    if (C.drain) throw new HttpError(503, "MARKET_MAKER_PAUSED"); // draining: finishing what's open, nothing new
+    if (C.drain) throw new HttpError(503, "MARKET_MAKER_PAUSED", "draining"); // draining: finishing what's open, nothing new
     const eth = await pub.getBalance({ address: account.address });
     if (eth >= C.minEthWei) return;
     if (Date.now() - lowGasLogged > 600_000) { lowGasLogged = Date.now(); log(`[mm] LOW GAS: ${Number(eth) / 1e18} ETH; not taking new trades until topped up`); }
-    throw new HttpError(503, "MARKET_MAKER_PAUSED");
+    throw new HttpError(503, "MARKET_MAKER_PAUSED", "low on ETH");
+  }
+  // Is the CSD node keeping up? Everything the bot knows of CSD is its node's word: the difficulty
+  // an order is checked against, the coins it holds, whether a payment is in a block. A node that
+  // has fallen behind (stopped, cut off from its peers, still syncing) answers all of that from the
+  // past. A buy taken then would lock the buyer's USDC and be paid into a node that can't get the
+  // payment mined before the lock runs out, at the bot's expense; a sale would wait on a payment the
+  // node never sees. So while the node's newest block is older than staleNodeSecs, no new trade is
+  // taken and no new offer published. Open trades go on being tried, and everything resumes by
+  // itself when the node has caught up. The operator is told when it starts, hourly, and when it ends.
+  const wall = C.clock ?? now;
+  let behind: { said: number } | null = null;
+  const ageWords = (secs: number) => secs >= 2 * 86400 ? `${Math.round(secs / 86400)} days` : secs >= 2 * 3600 ? `${Math.round(secs / 3600)} hours` : `${Math.round(secs / 60)} minutes`;
+  function nodeBehind(height: number, time: number): boolean {
+    const age = wall() - time;
+    if (!(age > C.staleNodeSecs)) { // (a block with no time on it says nothing either way)
+      if (behind) { behind = null; log(`[mm] CSD node has caught up (height ${height}); taking new trades again`); }
+      return false;
+    }
+    if (!behind || Date.now() - behind.said > 3_600_000) {
+      behind = { said: Date.now() };
+      log(`[mm] CSD NODE BEHIND: the newest block ${csdBase} has (height ${height}) is ${ageWords(age)} old. Not taking new trades until it catches up: check that the node is running and has peers`);
+    }
+    return true;
+  }
+  async function needNode() {
+    const tip = await node.tip(), hd = await node.headerAt(tip.height);
+    if (nodeBehind(tip.height, Number(hd.time))) throw new HttpError(503, "MARKET_MAKER_PAUSED", "its CSD node is behind");
+    return { tip, bits: Number(hd.bits) };
+  }
+  // What's turned down is written to the journal as well as answered: the reason, at most once a
+  // minute for each, with a count of the rest (requests come over AON from anyone, and a flood of
+  // them mustn't fill the disk). Without it a bot that declines everything looks, from its log, idle.
+  const declines = new Map<string, { at: number; more: number }>();
+  function declined(what: string, ref: string, e: any, answered = true) {
+    const reason = e instanceof HttpError ? e.message + (e.why ? ` (${e.why})` : "") : `INTERNAL_ERROR: ${e?.shortMessage ?? e?.message ?? e}`;
+    // (PRICE_MOVED:123 and PRICE_MOVED:124 are one reason)
+    const k = `${what}:${reason.replace(/:[^]*$/, "")}`, d = declines.get(k), t = Date.now();
+    if (d && t - d.at < 60_000) { d.more++; return; }
+    log(`[mm] ${answered ? "declined" : "ignored"} ${what} ${ref}: ${reason}` + (d?.more ? ` (and ${d.more} more for the same reason since it was last said)` : ""));
+    declines.delete(k); declines.set(k, { at: t, more: 0 });
+    while (declines.size > 200) declines.delete(declines.keys().next().value!);
   }
   const authHashOf = (auth: any) => hashTypedData({ domain, types: AUTH_TYPES, primaryType: "CsdUsdcAuthorization", message: authTuple(auth) });
   const strAuth = (a: any) => Object.fromEntries(Object.entries(authTuple(a)).map(([k, v]) => [k, String(v)]));
@@ -334,7 +378,7 @@ export async function startMarketMaker(cfg: MarketMakerConfig) {
   // Recent blocks, indexed by txid. (The node's /tx/:id scans the whole chain
   // for a transaction that isn't mined yet, too heavy to poll.)
   const WINDOW = 120, blocks = new Map<number, { hash: string; txids: string[] }>();
-  let tipHeight = 0, tipHash = "";
+  let tipHeight = 0, tipHash = "", tipTime = 0; // (tipTime: the newest block's own time, for nodeBehind)
   async function syncBlocks() {
     const tip = await node.tip(); if (tip.hash === tipHash) return;
     const from = Math.max(0, tip.height - WINDOW + 1);
@@ -353,6 +397,7 @@ export async function startMarketMaker(cfg: MarketMakerConfig) {
       if (!b?.ok) return; // node mid-reorg; try next tick
       if (forkAt === null && blocks.has(h) && blocks.get(h)!.hash !== b.hash) forkAt = h;
       got.push([h, { hash: b.hash, txids: (b.txs ?? []).map((x: any) => String(x.txid).toLowerCase()) }]);
+      if (h === tip.height) tipTime = Number(b.header?.time ?? 0);
     }
     for (const [h, b] of got) blocks.set(h, b);
     if (forkAt !== null && tipHeight > 0) {
@@ -498,6 +543,7 @@ export async function startMarketMaker(cfg: MarketMakerConfig) {
     for (const side of C.sides) {
       if (C.drain) continue; // draining: no new offers (the last ones run out on their own)
       if (side === "buy" && S.halt) continue; // stopped buying CSD: no new offer (the last one runs out within the hour)
+      if (behind) continue; // its CSD node has fallen behind: no new offers until it has caught up
       if (!stale(S.offers[side])) continue;
       // Each offer references the one it replaces, so anyone holding an old one can find the newest
       const o = await signed({ objectType: "offer", schemaVersion: "1", namespace: NS, createdAt: Date.now(), references: ref(S.offers[side]?.hash),
@@ -556,6 +602,7 @@ export async function startMarketMaker(cfg: MarketMakerConfig) {
     // balance could back many locks that all but one revert, at the bot's expense
     if (Object.values(S.trades).some(t => t.kind === "buy" && t.status === "locking" && (t.auth.buyer.toLowerCase() === auth.buyer.toLowerCase() || t.ip === ip)))
       throw new HttpError(429, "FINISH_YOUR_OTHER_BUY");
+    const { bits } = await needNode(); // (first: on a node that's behind, the checks below would be against the past)
     const t0 = await chainNow();
     if (auth.sellerUsdcRecipient !== account.address) bad("NOT_FOR_THIS_MARKET_MAKER");
     if (auth.usdc !== usdc) bad("WRONG_TOKEN");
@@ -568,7 +615,6 @@ export async function startMarketMaker(cfg: MarketMakerConfig) {
     if (auth.executorFeeAmount < C.feeUsdc) bad("FEE_TOO_LOW");
     if (auth.usdcAmount + auth.executorFeeAmount > C.maxTradeUsdc || auth.usdcAmount < C.minTradeUsdc) bad("TRADE_SIZE");
     // The difficulty the user signed must let real blocks count, or the bot could never prove the payment
-    const tip = await node.tip(); const bits = Number((await node.headerAt(tip.height)).bits);
     if (auth.csdMaxTarget < bitsToTarget(bits)) bad("CSD_MAX_TARGET_TOO_HARD");
     const to = (auth.sellerCsdScriptHash.slice(0, 42)) as Hex;
     if (ownKeys().some(k => k.addr20 === to)) bad("CSD_ADDRESS_IS_OURS");
@@ -664,6 +710,7 @@ export async function startMarketMaker(cfg: MarketMakerConfig) {
     const requestDigest = saleDigest(body, csd, recipient);
     const prior = requestDigest && Object.values(S.trades).find(t => t.kind === "sell" && t.requestDigest === requestDigest);
     if (prior) return tradeView(prior);
+    const { bits } = await needNode(); // (first: the seller's coins and the payment to come are both the node's word)
     const { ids: coins, owners } = await checkSaleCoins(body, csd, recipient);
     sellOpenLimits(ip, owners);
     let out: bigint; try { out = quoteSell(sellQuotePool(), csd); } catch (e: any) { return bad(e.message); }
@@ -675,7 +722,6 @@ export async function startMarketMaker(cfg: MarketMakerConfig) {
     const bal = await pub.readContract({ address: usdc, abi: ERC20, functionName: "balanceOf", args: [account.address] });
     if (bal < usdcAmount + C.sellExecutorFeeUsdc) throw new HttpError(503, "NOT_ENOUGH_USDC_RIGHT_NOW");
     await needGas();
-    const tip = await node.tip(); const bits = Number((await node.headerAt(tip.height)).bits);
     const keyIndex = S.nextKey++; const k = key(keyIndex); const t0 = await chainNow();
     // Many confirmations: the bot releases early anyway, and it makes faking a proof against its own locks expensive
     const auth = authTuple({ buyer: account.address, sellerUsdcRecipient: recipient, sellerCsdScriptHash: addr20ToBytes32(k.addr20), csdGenesisHash: C.csdGenesis,
@@ -854,6 +900,7 @@ export async function startMarketMaker(cfg: MarketMakerConfig) {
   async function tick() {
     const tNow = await chainNow();
     await syncBlocks();
+    if (tipTime) nodeBehind(tipHeight, tipTime); // (said in the journal when it starts and ends, trades or no trades)
     for (const t of Object.values(S.trades)) {
       // A finished sale with no release transaction on record (it was final before the bot saw its
       // own release go through): find it once, so the sale gets its receipt
@@ -1068,10 +1115,10 @@ export async function startMarketMaker(cfg: MarketMakerConfig) {
       const a = P.authorization, auth = authTuple(a), h = authHashOf(auth), client = `buyer:${auth.buyer.toLowerCase()}`;
       if (!S.trades[h]) {
         if (budget.buy <= 0) return "defer";
-        try { limitRate(`newbuy:${auth.buyer.toLowerCase()}`, C.newBuysPerMinute); } catch (e: any) { await respond(o, asError(e)); return "drop"; }
+        try { limitRate(`newbuy:${auth.buyer.toLowerCase()}`, C.newBuysPerMinute); } catch (e: any) { declined("buy", h, e); await respond(o, asError(e)); return "drop"; }
         budget.buy--;
         const bal = await pub.readContract({ address: usdc, abi: ERC20, functionName: "balanceOf", args: [auth.buyer] });
-        if (bal < auth.usdcAmount + auth.executorFeeAmount) return "drop";
+        if (bal < auth.usdcAmount + auth.executorFeeAmount) { declined("buy", h, new HttpError(400, "BUYER_HOLDS_TOO_LITTLE_USDC"), false); return "drop"; }
         vouch(auth.buyer.toLowerCase());
       }
       try {
@@ -1092,6 +1139,7 @@ export async function startMarketMaker(cfg: MarketMakerConfig) {
             save();
           }
         }
+        declined("buy", h, e);
         await respond(o, asError(e));
       }
     } else if (kind === "sale") {
@@ -1117,14 +1165,14 @@ export async function startMarketMaker(cfg: MarketMakerConfig) {
         const v = await serial(() => sellOpen({ csdAmount: P.csdAmount, usdcRecipient: P.usdcRecipient, minUsdcOut: P.minUsdcOut, validUntil: P.validUntil,
           coins: P.coins, proofs: o.signature?.proofs }, `seller:${signers[0]}`, o));
         await respond(o, { accepted: true, ...v });
-      } catch (e: any) { await respond(o, asError(e)); }
+      } catch (e: any) { declined("sale", String(o.objectHash), e); await respond(o, asError(e)); }
     } else {
       const t = saleFor(o); if (!t) return "drop";
       try {
         limitRate(`pay:${t.authHash}`, 10);
         const v = await serial(() => sellPay({ authHash: t.authHash, tx: P.csdTx, arrivedAt: Math.floor(Number(o.arrivedAt ?? Date.now()) / 1000) }));
         await respond(o, { accepted: true, ...v });
-      } catch (e: any) { await respond(o, asError(e)); }
+      } catch (e: any) { declined("payment for sale", t.authHash, e); await respond(o, asError(e)); }
     }
   }
   // Waiting objects, per kind, keyed by request (an authorization's hash, a sale request's digest),
@@ -1380,7 +1428,7 @@ export async function startMarketMaker(cfg: MarketMakerConfig) {
       bestAsk: String(quoteBuy(p, 100_000_000n)), bestBid: String(quoteSell(p, 100_000_000n)),
       limits: { minTradeUsdc: String(C.minTradeUsdc), maxTradeUsdc: String(C.maxTradeUsdc), buyConfirmations: C.buyConfirmations, sellsPaused,
         instantSells: BigInt(S.lossUsdc) < C.maxLossUsdc, instantRoomUsdc: String(C.maxUnconfirmedUsdc - exposure()) },
-      csd: { height: tip.height, bits, suggestedMaxTarget: String(signTarget(bits)) },
+      csd: { height: tip.height, bits, suggestedMaxTarget: String(signTarget(bits)), behind: !!behind },
       offers: { sell: S.offers?.sell?.hash, buy: S.offers?.buy?.hash },
       asks: l.asks.map(x => ({ price: String(x.price), csd: String(x.csd) })), bids: l.bids.map(x => ({ price: String(x.price), csd: String(x.csd) })),
       recent,
@@ -1462,6 +1510,7 @@ export async function startMarketMaker(cfg: MarketMakerConfig) {
   });
   await new Promise<void>(r => server.listen(C.port, C.host ?? "127.0.0.1", r));
   for (const t of Object.values(S.trades)) if (t.status === "locking" || t.status === "opening") watchLock(t);
+  await needNode().catch(() => {}); // (so a node that's behind is known, and said, before the first offers would go out)
   await refreshOffers().catch(e => log(`[mm] offers: ${e.message}`));
   loop(); watchLoop();
   log(`[mm] ${account.address} listening on ${C.host ?? "127.0.0.1"}:${C.port}; pool ${Number(pool().usdc) / 1e6} USDC + ${Number(pool().csd) / 1e8} CSD, CSD inventory ${inventory.addr20}`);

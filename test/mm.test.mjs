@@ -55,7 +55,8 @@ const STATE = "/tmp/claude-0/mm-test-state.json"; rmSync(STATE, { force: true })
 const logs = [];
 const aonNode = await startFakeAonNode({ port: 18993 }), A = aonApi(aonNode.url);
 const published = { find: (f) => [...aonNode.objects.values()].find(f) };
-const mmCfg = { rpcUrl: RPC, privateTxRpc: RPC, chainId: 31337, privateKey: MM_KEY, settlement, usdc, csdApi: csd.url, csdGenesis: GENESIS, csdSeed: MM_SEED,
+let skew = 0; // (seconds the bot's clock runs ahead of the machine's: far ahead, and its CSD node looks long behind)
+const mmCfg = { clock: () => Math.floor(Date.now() / 1000) + skew, rpcUrl: RPC, privateTxRpc: RPC, chainId: 31337, privateKey: MM_KEY, settlement, usdc, csdApi: csd.url, csdGenesis: GENESIS, csdSeed: MM_SEED,
   stateFile: STATE, port: 18990, allowedOrigins: ["https://covenant.market"], initialPool: { usdc: 150_000_000n, csd: 1000n * 100_000_000n },
   maxUnconfirmedUsdc: 10_000_000n, maxLossUsdc: 1_000_000n, sellPayWindowSecs: 8, trustProxy: true,
   pollMs: 60_000, watchMs: 600_000, rebroadcastSecs: 1, declinedCheckMs: 0, newBuysPerMinute: 1000, log: (...a) => logs.push(a.join(" ")), aonNodeUrl: aonNode.url };
@@ -316,7 +317,23 @@ console.log("\n[2d] Low on ETH: no new trades, so what's left finishes the open 
   await rpc("anvil_setBalance", [mmEvm.address, "0x" + (10n ** 15n).toString(16)]); // 0.001 ETH
   const x = await signBuy({ csdAmount: 10n * 100_000_000n, usdcAmount: quoteBuy(pool(), 10n * 100_000_000n), key: userCsd.key(60) });
   check((await post("/buy", x.body)).error === "MARKET_MAKER_PAUSED" && !tr(x.hash) && logs.some(l => l.includes("LOW GAS")), "below the ETH reserve a new buy is declined (nothing locked) and the operator is warned");
+  check(logs.some(l => l.includes(`declined buy ${x.hash}: MARKET_MAKER_PAUSED (low on ETH)`)), "and the buy it turned down is in its journal, with the reason");
   await rpc("anvil_setBalance", [mmEvm.address, "0x" + eth.toString(16)]); }
+
+console.log("\n[2e] Its CSD node fallen behind: no new trades, and the journal says why");
+{ const n0 = logs.length, said = () => logs.slice(n0), ten = 10n * 100_000_000n;
+  skew = 3650 * 86400; // (by the bot's clock, the newest block its node has is years old)
+  const x = await signBuy({ csdAmount: ten, usdcAmount: quoteBuy(pool(), ten), key: userCsd.key(62) });
+  check((await post("/buy", x.body)).error === "MARKET_MAKER_PAUSED" && !tr(x.hash) && said().some(l => l.includes("CSD NODE BEHIND")), "with its CSD node behind a new buy is declined (nothing locked) and the operator is told the node is behind");
+  check(said().some(l => l.includes(`declined buy ${x.hash}: MARKET_MAKER_PAUSED (its CSD node is behind)`)), "the buy it turned down is in its journal, with the reason");
+  const sale = await openSale(ten, await fresh(30));
+  check(sale.error === "MARKET_MAKER_PAUSED" && said().some(l => /declined sale 0x[0-9a-f]{64}: MARKET_MAKER_PAUSED \(its CSD node is behind\)/.test(l)), "a sale is declined the same way, and that's in the journal too");
+  const x2 = await signBuy({ csdAmount: ten, usdcAmount: quoteBuy(pool(), ten), key: userCsd.key(63) });
+  check((await post("/buy", x2.body)).error === "MARKET_MAKER_PAUSED" && said().filter(l => l.includes("declined buy")).length === 1 && said().filter(l => l.includes("CSD NODE BEHIND")).length === 1,
+    "more of the same within the minute are counted, not written: a flood of requests can't fill the journal");
+  check((await get("/market")).csd.behind === true, "its market view says its node is behind");
+  skew = 0; await mm.tick();
+  check(said().some(l => l.includes("CSD node has caught up")) && (await get("/market")).csd.behind === false, "when the node has caught up it says so, and takes trades again (every trade below is one)"); }
 
 console.log("\n[3] User sells 40 CSD: USDC released before any CSD block");
 let sold;
@@ -639,6 +656,12 @@ console.log("\n[8] Watchtower: a maker that never releases a paid sale; another 
   check(Array.isArray(d.openTrades()) && d.openTrades().length === 0, "and has nothing open, so --drain would exit at once");
   check(Array.isArray(mm.openTrades()), "the running bot reports its open trades for --drain");
   await d.stop(); rmSync(STATE + ".drain", { force: true }); }
+
+// [behind] A bot started on a CSD node that has fallen behind says so at once, and publishes no offers
+{ const said = [], d = await startMarketMaker({ ...mmCfg, privateKey: "0x7c852118294e51e653712a81e05800f419141751be58f605c371e15141b007a6", csdSeed: "0x" + "73".repeat(32),
+    stateFile: STATE + ".behind", port: mmCfg.port + 8, clock: () => Math.floor(Date.now() / 1000) + 3650 * 86400, log: (...a) => said.push(a.join(" ")) });
+  check(said.some(l => l.includes("CSD NODE BEHIND")) && !d.state().offers?.sell && !d.state().offers?.buy, "a bot started on a node that's behind says so at once and publishes no offers");
+  await d.stop(); rmSync(STATE + ".behind", { force: true }); }
 
 await mm.stop(); await csd.close(); await aonNode.close();
 if (logs.some(l => l.includes("INTERNAL"))) console.log(logs.join("\n"));
